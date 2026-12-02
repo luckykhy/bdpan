@@ -1,0 +1,36 @@
+# 构建产物
+bdpan.exe
+*.exe
+
+# 运行日志(仓库根 *.log 已忽略,此处兜底)
+*.log
+
+# 本地凭据与运行时目录: 绝不入库
+service-home/
+.workbuddy/
+
+# 部署时留下的 exe 备份
+*.bak
+*.bak-*
+
+# Added by Portable GitHub upload
+node_modules/
+dist/
+build/
+out/
+target/
+coverage/
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.sqlite
+*.sqlite3
+*.db
+*.log
