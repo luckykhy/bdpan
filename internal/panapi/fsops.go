@@ -120,6 +120,35 @@ func (c *Client) Mkdir(dirPath string) error {
 	return nil
 }
 
+// MkdirOne 只创建最后一级目录(父目录须已存在),已存在时也返回成功。
+// 递归上传时父目录已由遍历顺序保证存在,可省掉 Mkdir 的逐级探测。
+func (c *Client) MkdirOne(dirPath string) error {
+	dirPath = path.Clean("/" + dirPath)
+	if dirPath == "/" {
+		return nil
+	}
+	var u string
+	var f url.Values
+	if c.InOAuth() {
+		u = c.addTokenParam("https://pan.baidu.com/rest/2.0/xpan/file?method=create")
+		f = form("path", dirPath, "isdir", "1", "size", "0", "block_list", "[]", "uploadid", "")
+	} else {
+		u = "https://pan.baidu.com/api/create?a=commit"
+		f = form("path", dirPath, "isdir", "1", "block_list", "[]")
+	}
+	var out struct {
+		envelope
+		FsID int64 `json:"fs_id"`
+	}
+	if err := c.callJSON(httpPOST, u, f, &out); err != nil {
+		if _, e := c.EntryByPath(dirPath); e == nil {
+			return nil // 并发或重跑时目录已存在
+		}
+		return err
+	}
+	return nil
+}
+
 // filemanagerResult 解析 xpan filemanager 的批量结果。
 type filemanagerResult struct {
 	envelope

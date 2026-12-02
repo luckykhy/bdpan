@@ -236,6 +236,7 @@ func (f *writeFile) Close() error {
 		}
 	}
 	f.fs.invalidateDir(pathDir(f.net))
+	f.fs.segCache.invalidatePath(f.net)
 	return nil
 }
 

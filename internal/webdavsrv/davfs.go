@@ -42,6 +42,9 @@ type DavFS struct {
 	quota        *Quota
 	quotaExpires time.Time
 	quotaTTL     time.Duration
+
+	// 跨请求段缓存: 客户端把文件拆成多次 Range 请求时共享已下载的段。
+	segCache *segCache
 }
 
 type dirCacheEntry struct {
@@ -68,6 +71,7 @@ func NewDavFS(backend Backend, root string, ttl time.Duration, tmpDir string) (*
 		quotaTTL:         10 * time.Minute,
 		cache:            map[string]*dirCacheEntry{},
 		dlinks:           map[string]*dlinkEntry{},
+		segCache:         newSegCache(segCacheLimit),
 	}, nil
 }
 
@@ -321,6 +325,7 @@ func (fs *DavFS) RemoveAll(ctx context.Context, name string) error {
 		return err
 	}
 	fs.invalidateDir()
+	fs.segCache.invalidatePath(net)
 	return nil
 }
 
@@ -330,6 +335,7 @@ func (fs *DavFS) Rename(ctx context.Context, oldName, newName string) error {
 		return err
 	}
 	fs.invalidateDir()
+	fs.segCache.invalidatePath(fs.netPath(oldName))
 	return nil
 }
 

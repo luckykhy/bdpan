@@ -127,6 +127,9 @@ func WithRetry(ctx context.Context, maxAttempts int, op func() error) error {
 		if attempt > 0 {
 			backoff := time.Duration(500<<uint(attempt-1))*time.Millisecond +
 				time.Duration(rand.Intn(250))*time.Millisecond
+			if backoff > 8*time.Second {
+				backoff = 8 * time.Second
+			}
 			select {
 			case <-ctx.Done():
 				return last

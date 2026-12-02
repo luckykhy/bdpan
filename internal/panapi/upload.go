@@ -18,11 +18,25 @@ import (
 )
 
 const (
-	// UploadSliceSize 是分片大小,百度限制单片 4MiB。
+	// UploadSliceSize 是默认分片大小,百度限制单片 4MiB。
 	UploadSliceSize = 4 << 20
+	// MaxUploadSliceSize 是分片大小上限,再大百度会拒绝。
+	MaxUploadSliceSize = 32 << 20
+	// MaxUploadSlices 是单文件分片数上限;超过后百度返回 part_id 非法(31299)。
+	MaxUploadSlices = 1024
 	// RapidSliceSize 是秒传校验所需的前 256KB 切片 md5。
 	RapidSliceSize = 256 << 10
 )
+
+// sliceSizeFor 按文件大小选择分片大小:默认 4MiB,大文件逐级翻倍,
+// 保证分片数不超过 MaxUploadSlices(否则百度的 part_id 会越界)。
+func sliceSizeFor(size int64) int64 {
+	s := int64(UploadSliceSize)
+	for size > 0 && (size+s-1)/s > MaxUploadSlices && s < MaxUploadSliceSize {
+		s <<= 1
+	}
+	return s
+}
 
 // PrecomputedHashes 是预先算好的上传校验值(WebDAV 写入时增量计算,免二次读盘)。
 type PrecomputedHashes struct {
@@ -30,6 +44,7 @@ type PrecomputedHashes struct {
 	ContentMD5 string // 整文件 md5
 	SliceMD5   string // 首 256KB md5(小文件时等于 ContentMD5)
 	BlockList  []string
+	SliceSize  int64 // 分片大小,0 表示用 UploadSliceSize
 }
 
 // UploadResult 是上传结果。
@@ -62,6 +77,9 @@ type uploadState struct {
 	UploadID   string   `json:"uploadid"`
 	BlockList  []string `json:"block_list"`
 	Done       []bool   `json:"done"`
+	SliceSize  int64    `json:"slice_size"`
+	ContentMD5 string   `json:"content_md5"`
+	SliceMD5   string   `json:"slice_md5"`
 }
 
 // UploadFile 上传本地文件(自动秒传检测 + 并行分片 + 断点续传)。
@@ -79,12 +97,24 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remotePath string, o
 	if st.IsDir() {
 		return nil, errors.New("不支持上传目录(请打包为 zip 后上传)")
 	}
-	blocks, contentMD5, sliceMD5, err := computeMD5s(f, st.Size())
-	if err != nil {
-		return nil, err
+	statePath := localPath + ".bdup-state"
+	ss := sliceSizeFor(st.Size())
+	hashes := PrecomputedHashes{Size: st.Size(), SliceSize: ss}
+	// 有可用的续传状态时直接复用其中的分片表,省掉整文件重算 md5(10GB 级很值)。
+	if cached, ok := loadUploadState(statePath, remotePath, st.Size(), ss); ok && cached.ContentMD5 != "" {
+		hashes.ContentMD5 = cached.ContentMD5
+		hashes.SliceMD5 = cached.SliceMD5
+		hashes.BlockList = cached.BlockList
+	} else {
+		blocks, contentMD5, sliceMD5, err := computeMD5s(f, st.Size(), ss)
+		if err != nil {
+			return nil, err
+		}
+		hashes.ContentMD5 = contentMD5
+		hashes.SliceMD5 = sliceMD5
+		hashes.BlockList = blocks
 	}
-	hashes := PrecomputedHashes{Size: st.Size(), ContentMD5: contentMD5, SliceMD5: sliceMD5, BlockList: blocks}
-	return c.UploadFileHashed(ctx, localPath, remotePath, hashes, overwrite, threads, progress, localPath+".bdup-state")
+	return c.UploadFileHashed(ctx, localPath, remotePath, hashes, overwrite, threads, progress, statePath)
 }
 
 // UploadFileHashed 用预计算的哈希走上传管线。
@@ -107,10 +137,14 @@ func (c *Client) UploadFileHashed(ctx context.Context, localPath, remotePath str
 	total := len(hashes.BlockList)
 	done := make([]bool, total)
 	var uploadID string
+	ss := hashes.SliceSize
+	if ss <= 0 {
+		ss = UploadSliceSize
+	}
 
 	// 1. 尝试复用续传状态
 	if statePath != "" {
-		if st, ok := loadUploadState(statePath, remotePath, hashes.Size); ok {
+		if st, ok := loadUploadState(statePath, remotePath, hashes.Size, ss); ok {
 			uploadID = st.UploadID
 			copy(done, st.Done)
 		}
@@ -183,6 +217,9 @@ func (c *Client) UploadFileHashed(ctx context.Context, localPath, remotePath str
 		UploadID:   uploadID,
 		BlockList:  hashes.BlockList,
 		Done:       done,
+		SliceSize:  ss,
+		ContentMD5: hashes.ContentMD5,
+		SliceMD5:   hashes.SliceMD5,
 	}
 	if len(missing) > 0 {
 		if threads > len(missing) {
@@ -206,11 +243,11 @@ func (c *Client) UploadFileHashed(ctx context.Context, localPath, remotePath str
 			go func() {
 				defer wg.Done()
 				for seq := range jobs {
-					buf := make([]byte, UploadSliceSize)
-					lo := int64(seq) * UploadSliceSize
+					buf := make([]byte, ss)
+					lo := int64(seq) * ss
 					room := hashes.Size - lo
-					if room > UploadSliceSize {
-						room = UploadSliceSize
+					if room > ss {
+						room = ss
 					}
 					if _, err := f.ReadAt(buf[:room], lo); err != nil && err != io.EOF {
 						select {
@@ -296,7 +333,7 @@ func (c *Client) finishCreate(remotePath string, size int64, blockMD5s []string,
 
 // doUploadSlice 上传单个分片(自带重试与频控退避)。
 func (c *Client) doUploadSlice(ctx context.Context, uploadID, remotePath string, seq int, data []byte) error {
-	return WithRetry(ctx, 3, func() error {
+	return WithRetry(ctx, 8, func() error {
 		v := form(
 			"method", "upload",
 			"type", "object",
@@ -362,15 +399,18 @@ func (c *Client) doUploadSlice(ctx context.Context, uploadID, remotePath string,
 }
 
 // computeMD5s 计算分片 md5 列表、整文件 md5(content) 与首 256KB md5(slice)。
-func computeMD5s(f *os.File, size int64) (blocks []string, content, slice string, err error) {
+func computeMD5s(f *os.File, size, sliceSize int64) (blocks []string, content, slice string, err error) {
+	if sliceSize <= 0 {
+		sliceSize = UploadSliceSize
+	}
 	hashAll := md5.New()
 	hashSlice := md5.New()
 	sliceHashed := false
 
-	buf := make([]byte, UploadSliceSize)
+	buf := make([]byte, sliceSize)
 	var off int64
 	for off < size {
-		n := int64(UploadSliceSize)
+		n := sliceSize
 		if size-off < n {
 			n = size - off
 		}
@@ -401,7 +441,7 @@ func computeMD5s(f *os.File, size int64) (blocks []string, content, slice string
 	return blocks, contentHex, slice, nil
 }
 
-func loadUploadState(path, remote string, size int64) (*uploadState, bool) {
+func loadUploadState(path, remote string, size, sliceSize int64) (*uploadState, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
@@ -412,6 +452,9 @@ func loadUploadState(path, remote string, size int64) (*uploadState, bool) {
 	}
 	if st.RemotePath != remote || st.Size != size || st.UploadID == "" || len(st.Done) != len(st.BlockList) {
 		return nil, false
+	}
+	if st.SliceSize != sliceSize {
+		return nil, false // 分片大小变了(旧状态来自固定 4MiB 实现),重新上传
 	}
 	return &st, true
 }
